@@ -7,6 +7,7 @@ const {
   resolveActor,
   sendActorError,
 } = require('../../middleware/resolveActor');
+const { employeeCanAccessOrder } = require('../../lib/employeeOrderAccess');
 
 const {
   reconcileSucceededPayment,
@@ -68,9 +69,18 @@ function getPool(req) {
 
 const MANAGER_PAYMENT_ROLES = new Set(['Manager']);
 
-function canPayOrder(actor, order) {
+async function canPayOrder({ pool, actor, order }) {
   if (!actor || !order) return false;
   if (MANAGER_PAYMENT_ROLES.has(actor.role)) return true;
+
+  if (actor.role === 'Employee') {
+    return employeeCanAccessOrder({
+      pool,
+      restaurantId: actor.restaurantId,
+      userId: actor.userId,
+      order,
+    });
+  }
 
   return (
     String(order.created_by_user_id || '') ===
@@ -151,6 +161,8 @@ router.post(
              id,
              restaurant_id,
              created_by_user_id,
+             table_id,
+             check_id,
              total_cents,
              paid_cents,
              comped_cents,
@@ -175,7 +187,7 @@ router.post(
 
         const order = orderQ.rows[0];
 
-        if (!canPayOrder(actor, order)) {
+        if (!(await canPayOrder({ pool: client, actor, order }))) {
           await client.query('ROLLBACK');
 
           return res.status(403).json({
