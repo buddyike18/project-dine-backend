@@ -1080,7 +1080,7 @@ module.exports = function buildOrdersRouter({ pool, verifyToken, handleError }) 
     try {
       const ctx = await resolveActorContext(req);
 
-      if (!isOperationalScope(ctx.role)) {
+      if (!isManagerScope(ctx.role)) {
         return res.status(403).json({ error: 'Forbidden' });
       }
 
