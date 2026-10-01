@@ -1436,6 +1436,265 @@ module.exports = function buildOrdersRouter({ pool, verifyToken, handleError }) 
   });
 
   // Get single order by id
+
+// QUICK only: append items to an existing financially untouched OPEN or SENT order.
+// Item mutation is not a lifecycle transition, so no order_events row is
+// written by this endpoint.
+router.post('/:id/items', verifyToken, async (req, res) => {
+  const client = await pool.connect();
+
+  try {
+    const ctx = await resolveActor(pool, req);
+
+    if (!isOperationalScope(ctx.role)) {
+      return res.status(403).json({
+        error: 'staff_required',
+      });
+    }
+
+    const submittedItems = req.body?.items;
+
+    if (!Array.isArray(submittedItems) || submittedItems.length === 0) {
+      return res.status(400).json({
+        error: 'items_required',
+      });
+    }
+
+    await client.query('BEGIN');
+
+    const orderResult = await client.query(
+      `SELECT
+         id,
+         restaurant_id,
+         table_id,
+         check_id,
+         created_by_user_id,
+         status,
+         type,
+         subtotal_cents,
+         tax_cents,
+         tip_cents,
+         total_cents,
+         paid_cents,
+         comped_cents
+       FROM orders
+       WHERE id = $1
+         AND restaurant_id = $2
+       FOR UPDATE`,
+      [req.params.id, ctx.restaurantId]
+    );
+
+    if (orderResult.rowCount !== 1) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        error: 'order_not_found',
+      });
+    }
+
+    const order = orderResult.rows[0];
+
+    const visible = await assertOrderVisible(order, ctx);
+
+    if (visible !== true) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({
+        error: 'order_not_visible',
+      });
+    }
+
+    if (
+      order.type !== 'QUICK' ||
+      order.table_id !== null ||
+      order.check_id !== null
+    ) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        error: 'quick_order_required',
+      });
+    }
+
+    if (order.status !== 'OPEN' && order.status !== 'SENT') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: 'quick_order_not_appendable',
+      });
+    }
+
+    if (
+      Number(order.paid_cents || 0) !== 0 ||
+      Number(order.comped_cents || 0) !== 0
+    ) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: 'quick_order_financially_touched',
+      });
+    }
+
+    const existingItemsResult = await client.query(
+      `SELECT
+         oi.id AS order_item_id,
+         oi.menu_item_id,
+         oi.quantity,
+         oim.group_id,
+         oim.option_id,
+         oim.quantity AS modifier_quantity
+       FROM order_items oi
+       LEFT JOIN order_item_modifiers oim
+         ON oim.order_item_id = oi.id
+        AND oim.restaurant_id = oi.restaurant_id
+       WHERE oi.order_id = $1
+         AND oi.restaurant_id = $2
+       ORDER BY oi.id ASC, oim.id ASC`,
+      [order.id, ctx.restaurantId]
+    );
+
+    const existingById = new Map();
+
+    for (const row of existingItemsResult.rows) {
+      let existing = existingById.get(row.order_item_id);
+
+      if (!existing) {
+        existing = {
+          menu_item_id: row.menu_item_id,
+          quantity: Number(row.quantity),
+          modifiers: [],
+        };
+
+        existingById.set(row.order_item_id, existing);
+      }
+
+      if (row.group_id !== null && row.option_id !== null) {
+        existing.modifiers.push({
+          group_id: row.group_id,
+          option_id: row.option_id,
+          quantity: Number(row.modifier_quantity || 1),
+        });
+      }
+    }
+
+    const existingItems = Array.from(existingById.values());
+    const combinedItems = [...existingItems, ...submittedItems];
+
+    const q = async (_step, sql, params) => client.query(sql, params);
+
+    const combinedPricing = await calculateCanonicalOrderPricing({
+      query: q,
+      restaurantId: ctx.restaurantId,
+      items: combinedItems,
+    });
+
+    const addedPricing = await calculateCanonicalOrderPricing({
+      query: q,
+      restaurantId: ctx.restaurantId,
+      items: submittedItems,
+    });
+
+    for (const item of addedPricing.normalizedItems) {
+      const itemInsert = await client.query(
+        `INSERT INTO order_items (
+           restaurant_id,
+           order_id,
+           menu_item_id,
+           name_snapshot,
+           unit_price_cents_snapshot,
+           quantity,
+           line_total_cents
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id`,
+        [
+          ctx.restaurantId,
+          order.id,
+          item.menu_item_id,
+          item.name_snapshot,
+          item.unit_price_cents_snapshot,
+          item.quantity,
+          (item.unit_price_cents_snapshot + item.modifier_total_cents) *
+            item.quantity,
+        ]
+      );
+
+      const orderItemId = itemInsert.rows[0].id;
+
+      for (const modifier of item.modifiers) {
+        await client.query(
+          `INSERT INTO order_item_modifiers (
+             restaurant_id,
+             order_item_id,
+             group_id,
+             option_id,
+             group_name_snapshot,
+             option_name_snapshot,
+             price_delta_cents_snapshot,
+             quantity
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [
+            ctx.restaurantId,
+            orderItemId,
+            modifier.group_id,
+            modifier.option_id,
+            modifier.group_name_snapshot,
+            modifier.option_name_snapshot,
+            modifier.price_delta_cents_snapshot,
+            modifier.quantity,
+          ]
+        );
+      }
+    }
+
+    const updatedOrderResult = await client.query(
+      `UPDATE orders
+       SET subtotal_cents = $1,
+           tax_cents = $2,
+           tip_cents = $3,
+           total_cents = $4
+       WHERE id = $5
+         AND restaurant_id = $6
+       RETURNING
+         id,
+         restaurant_id,
+         table_id,
+         check_id,
+         created_by_user_id,
+         status,
+         type,
+         subtotal_cents,
+         tax_cents,
+         tip_cents,
+         total_cents,
+         paid_cents,
+         comped_cents`,
+      [
+        combinedPricing.subtotal_cents,
+        combinedPricing.tax_cents,
+        combinedPricing.tip_cents,
+        combinedPricing.total_cents,
+        order.id,
+        ctx.restaurantId,
+      ]
+    );
+
+    await client.query('COMMIT');
+
+    return res.status(200).json({
+      order: updatedOrderResult.rows[0],
+      items_added: addedPricing.normalizedItems.length,
+    });
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (_) {
+      // Preserve original error.
+    }
+
+    return handleErrorWithStatus(res, err);
+  } finally {
+    client.release();
+  }
+});
+
+
   router.get('/:id', verifyToken, async (req, res) => {
     const orderId = req.params.id;
 
