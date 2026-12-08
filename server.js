@@ -423,28 +423,64 @@ const configuredFirebaseProjectId = String(
   config.firebase.projectId || ''
 ).trim();
 
-if (!configuredFirebaseKeyPath) {
-  failStartup('firebase_config','FIREBASE_SERVICE_ACCOUNT_PATH is required');
-}
-
 if (!configuredFirebaseProjectId) {
   failStartup('firebase_config','FIREBASE_PROJECT_ID is required');
 }
 
-const firebaseKeyPath = path.resolve(configuredFirebaseKeyPath);
-
-if (!fs.existsSync(firebaseKeyPath)) {
-  failStartup('firebase_config','Firebase service account file not found');
-}
+const firebaseServiceAccountJson = String(
+  config.firebase.serviceAccountJson || ''
+).trim();
 
 let serviceAccount;
 
-try {
-  serviceAccount = JSON.parse(
-    fs.readFileSync(firebaseKeyPath, 'utf8')
+if (config.app.env !== 'production' && firebaseServiceAccountJson) {
+  try {
+    serviceAccount = JSON.parse(firebaseServiceAccountJson);
+  } catch (_) {
+    failStartup(
+      'firebase_config',
+      'Firebase service account JSON is invalid'
+    );
+  }
+} else {
+  if (!configuredFirebaseKeyPath) {
+    failStartup(
+      'firebase_config',
+      'FIREBASE_SERVICE_ACCOUNT_PATH is required'
+    );
+  }
+
+  const firebaseKeyPath = path.resolve(configuredFirebaseKeyPath);
+
+  if (!fs.existsSync(firebaseKeyPath)) {
+    failStartup(
+      'firebase_config',
+      'Firebase service account file not found'
+    );
+  }
+
+  try {
+    serviceAccount = JSON.parse(
+      fs.readFileSync(firebaseKeyPath, 'utf8')
+    );
+  } catch (err) {
+    failStartup(
+      'firebase_config',
+      'Firebase service account file is invalid JSON',
+      err
+    );
+  }
+}
+
+if (
+  !serviceAccount ||
+  typeof serviceAccount !== 'object' ||
+  Array.isArray(serviceAccount)
+) {
+  failStartup(
+    'firebase_config',
+    'Firebase service account must be a JSON object'
   );
-} catch (err) {
-  failStartup('firebase_config','Firebase service account file is invalid JSON', err);
 }
 
 if (

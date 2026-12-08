@@ -387,9 +387,18 @@ function buildConfig() {
 
   const databaseUrl = required('DATABASE_URL');
   const firebaseProjectId = required('FIREBASE_PROJECT_ID');
-  const firebaseServiceAccountPath = required(
-    'FIREBASE_SERVICE_ACCOUNT_PATH'
-  );
+  const firebaseServiceAccountJson = String(
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON || ''
+  ).trim();
+
+  if (appEnv === 'production' && firebaseServiceAccountJson) {
+    fail('FIREBASE_SERVICE_ACCOUNT_JSON is not permitted in production');
+  }
+
+  const firebaseServiceAccountPath =
+    appEnv !== 'production' && firebaseServiceAccountJson
+      ? String(process.env.FIREBASE_SERVICE_ACCOUNT_PATH || '').trim()
+      : required('FIREBASE_SERVICE_ACCOUNT_PATH');
   const stripeSecretKey = required('STRIPE_SECRET_KEY');
   const stripeWebhookSecret = required('STRIPE_WEBHOOK_SECRET');
   const adminRoleSecret = required('ADMIN_ROLE_SECRET');
@@ -563,6 +572,7 @@ function buildConfig() {
     firebase: {
       projectId: firebaseProjectId,
       serviceAccountPath: firebaseServiceAccountPath,
+      serviceAccountJson: firebaseServiceAccountJson,
     },
 
     stripe: {
